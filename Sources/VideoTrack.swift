@@ -20,6 +20,7 @@ final class VideoTrack: @unchecked Sendable {
     private var framesWritten = 0
     private var timer: DispatchSourceTimer?
     private var failed = false
+    private var endTime: Double?
 
     init(size: CGSize, frameRate: Int, output: URL) throws {
         width = Int(size.width)
@@ -44,11 +45,20 @@ final class VideoTrack: @unchecked Sendable {
         )
     }
 
+    /// Stops the clock. Sound and picture must get the same end, however long the capture takes to stop.
+    func end(at time: Double) {
+        queue.sync {
+            endTime = time
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
     /// Call on `queue` with a 420v pixel buffer.
     func add(_ buffer: CVPixelBuffer) {
         guard let scaled = scale(buffer) else { return }
         picture = scaled
-        guard startTime == nil else { return }
+        guard startTime == nil, endTime == nil else { return }
 
         let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         startTime = now
@@ -63,13 +73,20 @@ final class VideoTrack: @unchecked Sendable {
     }
 
     /// Blocks until the track is encoded.
-    func finish(at endTime: Double) throws {
+    func finish() throws {
+        queue.sync {
+            if let endTime { write(until: endTime) }
+        }
+        try encoder.finish()
+    }
+
+    func cancel() {
         queue.sync {
             timer?.cancel()
             timer = nil
-            write(until: endTime)
+            failed = true
         }
-        try encoder.finish()
+        encoder.cancel()
     }
 
     private func write(until time: Double) {

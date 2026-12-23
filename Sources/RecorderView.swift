@@ -2,54 +2,159 @@ import SwiftUI
 
 struct RecorderView: View {
     @ObservedObject var model: RecorderModel
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let accent = Color(red: 0.40, green: 0.32, blue: 0.87)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            settings.disabled(model.isBusy)
-            microphone
-            recordButton
+        VStack(alignment: .leading, spacing: 14) {
+            transport
+            panel {
+                settings.disabled(model.isBusy)
+                Divider()
+                microphone
+            }
             messages
             if !model.unsaved.isEmpty { unsavedList }
         }
-        .padding(24)
-        .frame(width: 460)
-        .fixedSize()
+        .onDisappear { model.endVoiceCheck() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshPermission()
+        }
+        .padding(18)
+        .frame(width: 480)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(scheme == .dark ? Color(red: 0.66, green: 0.61, blue: 1) : accent)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: model.microphoneMode)
     }
 
-    // MARK: - Settings
+    private func panel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 15, content: content)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.background, in: RoundedRectangle(cornerRadius: 15))
+            .overlay(RoundedRectangle(cornerRadius: 15).stroke(.primary.opacity(0.09), lineWidth: 1))
+    }
+
+    private var transport: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(model.isRecording ? Color(red: 1, green: 0.34, blue: 0.42) : Color.white.opacity(0.7))
+                        .frame(width: 8, height: 8)
+                    Text(model.isRecording ? "Recording" : model.isBusy ? "Please wait" : "Ready to record")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                if case .recording(let since) = model.state {
+                    TimelineView(.periodic(from: since, by: 1)) { context in
+                        VStack(alignment: .leading, spacing: 7) {
+                            clock(context.date.timeIntervalSince(since))
+                            Label(Self.fileSize(model.currentSize) + "  ·  MP4", systemImage: "speaker.wave.2.fill")
+                                .font(.callout).opacity(0.78)
+                        }
+                    }
+                } else {
+                    clock(0)
+                    Label("System audio  ·  MP4", systemImage: "speaker.wave.2.fill")
+                        .font(.callout).opacity(0.78)
+                }
+            }
+            Spacer()
+            switch model.state {
+            case .idle:
+                actionButton("Record", symbol: "record.circle.fill") { await model.start() }
+                    .keyboardShortcut(.return, modifiers: .command)
+            case .recording:
+                actionButton("Stop", symbol: "stop.fill") { await model.stop() }
+                    .keyboardShortcut(.return, modifiers: .command)
+            case .starting, .finishing:
+                HStack {
+                    ProgressView().controlSize(.small).colorScheme(.dark)
+                    Text(model.state == .starting ? "Starting…" : "Finishing…")
+                }
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 19)
+        .background {
+            ZStack(alignment: .trailing) {
+                LinearGradient(colors: [Color(red: 0.10, green: 0.075, blue: 0.25),
+                                        Color(red: 0.27, green: 0.18, blue: 0.60)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                ForEach([156, 214, 272], id: \.self) { diameter in
+                    Circle().stroke(.white.opacity(0.085), lineWidth: 1)
+                        .frame(width: CGFloat(diameter), height: CGFloat(diameter))
+                        .offset(x: CGFloat(diameter) / 2 - 84)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 17))
+    }
+
+    private func clock(_ interval: TimeInterval) -> some View {
+        Text(Self.elapsed(interval))
+            .font(.system(size: 34, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+    }
+
+    private func actionButton(
+        _ title: String, symbol: String, action: @escaping @MainActor () async -> Void
+    ) -> some View {
+        Button { Task { await action() } } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).foregroundStyle(Color(red: 0.89, green: 0.10, blue: 0.24))
+                Text(title).foregroundStyle(Color(red: 0.13, green: 0.09, blue: 0.27))
+            }
+            .font(.system(size: 16, weight: .semibold))
+            .frame(width: 124, height: 46)
+            .background(.white, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(title + " (⌘↩)")
+    }
+
+    private func rowLabel(_ title: String, _ symbol: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(.tint).frame(width: 18)
+            Text(title).fontWeight(.medium)
+        }
+        .frame(width: 100, alignment: .leading)
+    }
 
     private var settings: some View {
-        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 14) {
             GridRow {
-                Text("Screen")
+                rowLabel("Screen", "display")
                 Picker("Screen", selection: $model.displayID) {
                     ForEach(NSScreen.screens, id: \.displayID) { Text($0.localizedName).tag($0.displayID) }
                 }
             }
             GridRow {
-                Text("Quality")
+                rowLabel("Quality", "slider.horizontal.3")
                 Picker("Quality", selection: $model.quality) {
                     ForEach(CompressionQuality.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .controlSize(.small)
             }
             GridRow {
-                Text("Frame rate")
+                rowLabel("Frame rate", "film")
                 Picker("Frame rate", selection: $model.frameRate) {
                     ForEach(FrameRateLimit.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .help("15 fps is enough for calls and presentations")
             }
         }
         .labelsHidden()
     }
 
     private var microphone: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Label("Microphone", systemImage: model.microphoneMode == .off ? "mic.slash" : "mic.fill")
-                Spacer()
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                rowLabel("Microphone", model.voiceLive ? "mic.fill" : "mic.slash")
                 Picker("Microphone", selection: Binding(
                     get: { model.microphoneMode },
                     set: { mode in Task { await model.setMicrophone(mode) } }
@@ -58,104 +163,40 @@ struct RecorderView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 250)
-                .help("Follow call records your voice only while you're unmuted in Zoom, Google Meet or Teams")
+                .help("Follow call uses the active call microphone only while the call can be verified as unmuted.")
+                .disabled(model.isBusy && !model.isRecording)
             }
-            if model.microphoneMode != .off {
-                Picker("Device", selection: $model.microphoneID) {
-                    Text("System default").tag("")
-                    ForEach(Microphone.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
-                }
-            }
-            if model.microphoneMode == .followCall { callStatus }
-        }
-    }
-
-    @ViewBuilder
-    private var callStatus: some View {
-        switch model.callState {
-        case .noPermission:
-            HStack {
-                Text("Allow Accessibility so the app can see your mute button.")
-                    .foregroundStyle(.orange)
+            HStack(spacing: 8) {
+                Image(systemName: model.voiceLive ? "waveform" : "lock.fill")
+                    .foregroundStyle(model.voiceLive ? Color.green : .secondary)
+                    .frame(width: 18)
+                Text(model.voiceStatus)
+                    .font(.callout)
+                    .foregroundStyle(model.voiceLive ? .primary : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button("Allow…") { MeetingMonitor.requestPermission() }
+                Spacer(minLength: 0)
+                if model.microphoneMode == .followCall && model.callState == .noPermission {
+                    Button("Allow…") { MeetingMonitor.requestPermission() }
+                        .controlSize(.small)
+                } else if model.microphoneMode == .followCall && !model.isBusy {
+                    Button(model.checkingVoice ? "End test" : "Test mic") { Task { await model.checkVoice() } }
+                        .controlSize(.small)
+                        .help("Check Follow call for up to one minute. No audio is saved.")
+                }
             }
-        case .noCall:
-            Text("No call right now, so your voice isn't recorded.").foregroundStyle(.secondary)
-        case .unknown:
-            Text("Can't see a mute button. Bring the call to the front, or choose On.").foregroundStyle(.orange)
-        case .muted:
-            Label("Muted in the call", systemImage: "mic.slash.fill").foregroundStyle(.secondary)
-        case .unmuted:
-            Label("Unmuted in the call", systemImage: "mic.fill").foregroundStyle(.green)
-        }
-    }
-
-    // MARK: - Recording
-
-    @ViewBuilder
-    private var recordButton: some View {
-        switch model.state {
-        case .idle:
-            bigButton("Record", icon: "record.circle", color: .red) { await model.start() }
-                .keyboardShortcut(.return, modifiers: .command)
-        case .starting:
-            progress("Starting…")
-        case .finishing:
-            progress("Finishing…")
-        case .recording(let since):
-            VStack(spacing: 12) {
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    HStack {
-                        Circle().fill(.red).frame(width: 10, height: 10)
-                        Text(Self.elapsed(context.date.timeIntervalSince(since)))
-                            .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
-                        Spacer()
-                        Text(Self.fileSize(model.currentSize))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-                if model.isInterrupted {
-                    Label("The screen is unavailable, reconnecting…", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                }
-                bigButton("Stop", icon: "stop.fill", color: .gray) { await model.stop() }
+            if model.checkingVoice {
+                ProgressView(value: model.voiceLevel, total: 1)
+                    .accessibilityLabel("Call microphone level")
             }
         }
     }
-
-    private func bigButton(
-        _ title: String, icon: String, color: Color, action: @escaping @MainActor () async -> Void
-    ) -> some View {
-        Button {
-            Task { await action() }
-        } label: {
-            Label(title, systemImage: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(color.gradient, in: RoundedRectangle(cornerRadius: 12))
-                .foregroundStyle(.white)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func progress(_ text: String) -> some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text(text).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-    }
-
-    // MARK: - Messages
 
     @ViewBuilder
     private var messages: some View {
+        if model.isInterrupted {
+            Label("Screen disconnected. Waiting for it to return.", systemImage: "display.trianglebadge.exclamationmark")
+                .foregroundStyle(.orange)
+        }
         if model.needsScreenPermission {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Allow Screen Recorder in System Settings, then quit and open the app again.")
@@ -167,13 +208,13 @@ struct RecorderView: View {
             }
         }
         if let error = model.errorMessage {
-            Label(error, systemImage: "xmark.circle.fill")
+            Label(error, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
                 .fixedSize(horizontal: false, vertical: true)
         }
         if let url = model.lastSaved {
             HStack {
-                Label("Saved: \(url.lastPathComponent)", systemImage: "checkmark.circle.fill")
+                Label(url.lastPathComponent, systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -184,28 +225,35 @@ struct RecorderView: View {
     }
 
     private var unsavedList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Not saved yet").font(.headline)
-            ForEach(model.unsaved) { recording in
-                HStack {
-                    Text(recording.date.formatted(date: .abbreviated, time: .shortened))
-                    Text(Self.fileSize(recording.size)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Save…") { Task { await model.save(recording) } }
-                    Button("Delete", role: .destructive) { model.delete(recording) }
-                }
+        panel {
+            Text("Not saved yet (\(model.unsaved.count))").font(.headline)
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(model.unsaved) { recording in
+                        HStack {
+                            Text(recording.date.formatted(date: .abbreviated, time: .shortened))
+                            Spacer()
+                            Text(Self.fileSize(recording.size)).foregroundStyle(.secondary)
+                            Button("Save…") { Task { await model.save(recording) } }
+                            Button(role: .destructive) { model.delete(recording) } label: {
+                                Image(systemName: "trash")
+                            }.help("Delete recording").accessibilityLabel("Delete recording")
+                        }
+                    }
+                }.padding(2)
             }
+            .frame(height: CGFloat(min(3, model.unsaved.count)) * 34)
         }
         .disabled(model.isBusy)
     }
 
     private static func fileSize(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private static func elapsed(_ interval: TimeInterval) -> String {
         let seconds = max(0, Int(interval))
-        return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
     }
 }
 

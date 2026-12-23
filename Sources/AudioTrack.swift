@@ -25,6 +25,7 @@ final class AudioTrack: @unchecked Sendable {
     private var nextFrame: [Source: Int] = [:]
     private var timer: DispatchSourceTimer?
     private var failed = false
+    private var endTime: Double?
 
     init(output: URL) throws {
         encoder = try TrackEncoder(
@@ -36,6 +37,7 @@ final class AudioTrack: @unchecked Sendable {
 
     func start(at time: Double) {
         queue.async { [self] in
+            guard endTime == nil else { return }
             startTime = time
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now(), repeating: 0.2)
@@ -44,6 +46,15 @@ final class AudioTrack: @unchecked Sendable {
             }
             self.timer = timer
             timer.resume()
+        }
+    }
+
+    /// Stops the clock. Sound and picture must get the same end, however long the capture takes to stop.
+    func end(at time: Double) {
+        queue.sync {
+            endTime = time
+            timer?.cancel()
+            timer = nil
         }
     }
 
@@ -67,13 +78,20 @@ final class AudioTrack: @unchecked Sendable {
     }
 
     /// Blocks until the track is encoded.
-    func finish(at endTime: Double) throws {
+    func finish() throws {
+        queue.sync {
+            if let endTime { write(until: endTime) }
+        }
+        try encoder.finish()
+    }
+
+    func cancel() {
         queue.sync {
             timer?.cancel()
             timer = nil
-            write(until: endTime)
+            failed = true
         }
-        try encoder.finish()
+        encoder.cancel()
     }
 
     private func write(until time: Double) {

@@ -5,6 +5,7 @@ let package = Package(
     name: "ScreenRecorder",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "ScreenRecorder", path: "Sources")
+        .executableTarget(name: "ScreenRecorder", path: "Sources"),
+        .testTarget(name: "ScreenRecorderTests", dependencies: ["ScreenRecorder"], path: "Tests")
     ]
 )

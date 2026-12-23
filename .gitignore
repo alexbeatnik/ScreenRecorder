@@ -2,3 +2,4 @@
 .swiftpm/
 ScreenRecorder.app/
 .DS_Store
+*.pkg

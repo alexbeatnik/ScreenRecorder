@@ -1,0 +1,96 @@
+name: Build
+
+# Every push to main builds an installer, kept with the run for 90 days.
+# A tag such as v0.1 also publishes it as a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the app version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Info.plist"
+            exit 1
+          fi
+
+      - name: Install ffmpeg to bundle
+        run: brew install ffmpeg
+
+      - name: Test
+        run: swift test
+
+      - name: Build
+        run: |
+          ./build-app.sh
+          ./build-installer.sh
+
+      - name: Install and check without Homebrew
+        run: |
+          rm -rf ScreenRecorder.app
+          sudo installer -pkg ScreenRecorder-*.pkg -target /
+          app=/Applications/ScreenRecorder.app
+          codesign --verify --deep --strict "$app"
+          no_brew='(version 1)(allow default)(deny file-read* (subpath "/opt/homebrew"))'
+          sandbox-exec -p "$no_brew" "$app/Contents/Helpers/ffmpeg" -v error -f lavfi -i testsrc2=d=1 \
+            -c:v libx264 -crf 27 -f null -
+          sandbox-exec -p "$no_brew" "$app/Contents/Helpers/ffprobe" -version
+          "$app/Contents/MacOS/ScreenRecorder" & pid=$!
+          sleep 5
+          kill "$pid"
+
+      - name: Describe
+        run: |
+          min_macos="$(plutil -extract LSMinimumSystemVersion raw /Applications/ScreenRecorder.app/Contents/Info.plist)"
+          {
+            echo "Records the screen, the Mac's sound and your voice in calls. ffmpeg is included."
+            echo
+            echo "**Requires** a Mac with Apple Silicon and macOS $min_macos or later."
+            echo
+            echo "**Install:** open the .pkg file. It isn't notarized by Apple, so macOS blocks it at first: allow it in System Settings → Privacy & Security, then open it again."
+            echo
+            echo "**Bundled software:** the app includes Homebrew builds of ffmpeg and its libraries, licensed under the GPL and other licenses (texts are in \`Contents/Resources/Licenses\`). Source code and build recipes, by version:"
+            echo
+            for formula in ffmpeg $(brew deps ffmpeg); do
+              url="$(brew info --json=v2 "$formula" | jq -r '.formulae[0].urls.stable.url')"
+              echo "- $(brew list --versions "$formula"): $url ([recipe](https://formulae.brew.sh/formula/$formula))"
+            done
+          } > NOTES.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenRecorder-installer
+          path: |
+            ScreenRecorder-*.pkg
+            NOTES.md
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenRecorder-installer
+      - run: |
+          gh release create "$GITHUB_REF_NAME" ScreenRecorder-*.pkg --verify-tag \
+            --title "Screen Recorder ${GITHUB_REF_NAME#v}" --notes-file NOTES.md

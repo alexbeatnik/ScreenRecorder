@@ -6,6 +6,7 @@ final class TrackEncoder: @unchecked Sendable {
     private let process = Process()
     private let input: FileHandle
     private let log: URL
+    private var isFinished = false
 
     init(inputArguments: [String], outputArguments: [String], output: URL) throws {
         let pipe = Pipe()
@@ -26,6 +27,20 @@ final class TrackEncoder: @unchecked Sendable {
         try process.run()
     }
 
+    deinit {
+        cancel()
+    }
+
+    var processID: pid_t { process.processIdentifier }
+
+    /// Ends ffmpeg without waiting; the track is of no use. Otherwise it would wait for input forever.
+    func cancel() {
+        guard !isFinished else { return }
+        isFinished = true
+        try? input.close()
+        if process.isRunning { process.terminate() }
+    }
+
     func write(_ data: Data) throws {
         do {
             try input.write(contentsOf: data)
@@ -36,6 +51,8 @@ final class TrackEncoder: @unchecked Sendable {
 
     /// Ends the track and waits until everything is encoded.
     func finish() throws {
+        guard !isFinished else { throw failure() }
+        isFinished = true
         try? input.close()
         process.waitUntilExit()
         if process.terminationStatus != 0 { throw failure() }

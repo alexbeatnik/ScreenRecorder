@@ -31,12 +31,14 @@ private struct MenuBarItems: View {
             Button("Start recording") { Task { await model.start() } }
                 .disabled(model.isBusy)
         }
+        Label(model.voiceStatus, systemImage: model.voiceLive ? "mic.fill" : "mic.slash")
         Picker("Microphone", selection: Binding(
             get: { model.microphoneMode },
             set: { mode in Task { await model.setMicrophone(mode) } }
         )) {
             ForEach(MicrophoneMode.allCases) { Text($0.rawValue).tag($0) }
         }
+        .disabled(model.isBusy && !model.isRecording)
         Divider()
         Button("Show window") {
             openWindow(id: "main")
@@ -47,13 +49,19 @@ private struct MenuBarItems: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var isQuitting = false
+
     /// Quitting during a recording finishes it first, so nothing is lost.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let model = RecorderModel.shared
         guard model.isBusy else { return .terminateNow }
-        Task {
-            await model.stop()
-            if !model.isBusy { sender.terminate(nil) }
+        if !isQuitting {
+            isQuitting = true
+            Task {
+                await model.finishBeforeQuitting()
+                isQuitting = false
+                sender.terminate(nil)
+            }
         }
         return .terminateCancel
     }

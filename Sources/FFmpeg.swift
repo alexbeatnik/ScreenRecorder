@@ -32,12 +32,14 @@ enum FFmpeg {
     }
 
     /// Passes each line of standard output to `onLine`; throws with ffmpeg's own message on failure.
+    /// Returns the errors ffmpeg reported but didn't treat as failure, such as damaged input.
+    @discardableResult
     static func run(
         _ tool: String,
         _ arguments: [String],
         started: (Process) -> Void = { _ in },
-        onLine: (String) -> Void
-    ) async throws {
+        onLine: (String) -> Void = { _ in }
+    ) async throws -> String {
         let path = try path(of: tool)
         let process = Process()
         let output = Pipe()
@@ -64,7 +66,8 @@ enum FFmpeg {
 
         if process.terminationStatus != 0 {
             let lastLine = message.split(whereSeparator: \.isNewline).last.map(String.init)
-            throw Failure(errorDescription: lastLine ?? "Compression failed")
+            throw Failure(errorDescription: lastLine ?? "ffmpeg failed")
         }
+        return message.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

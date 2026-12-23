@@ -1,13 +1,13 @@
 import AppKit
 import ApplicationServices
-import CoreAudio
+import CoreMedia
 
 /// Tells whether the user is muted in a Zoom, Google Meet or Teams call.
 ///
 /// Calling apps usually keep the microphone open while muted, so its use alone says nothing.
 /// The state is read from the app's own mute button instead, through macOS Accessibility.
 final class MeetingMonitor: @unchecked Sendable {
-    enum State: Equatable {
+    enum State: Equatable, Sendable {
         case noPermission
         case noCall
         /// Something uses the microphone, but no known mute button has been seen yet.
@@ -16,15 +16,8 @@ final class MeetingMonitor: @unchecked Sendable {
         case unmuted
     }
 
-    /// Called on a private queue after every check.
-    var onUpdate: ((State) -> Void)?
-
     private let queue = DispatchQueue(label: "recorder.meeting", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var timer: DispatchSourceTimer?
-    private var lastKnown: State?
-    private var webButtons: [AXUIElement] = []
-    private var nextSearch = Date.distantPast
-    /// Apps asked to expose their pages, by process.
     private var exposed: [pid_t: AXUIElement] = [:]
 
     private static let zoom = "us.zoom.xos"
@@ -38,18 +31,25 @@ final class MeetingMonitor: @unchecked Sendable {
     ]
 
     static func requestPermission() {
-        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        // The value of kAXTrustedCheckOptionPrompt, which Swift 6 doesn't allow to be read.
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
-    func start() {
+    static func supports(_ pid: pid_t) -> Bool {
+        guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+        return id == zoom || teams.contains(id) || browsers.contains(id)
+    }
+
+    static var now: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+
+    func start(_ update: @escaping @Sendable (CallTracker.Observation) -> Void) {
         queue.async { [self] in
             guard timer == nil else { return }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now(), repeating: 0.25, leeway: .milliseconds(20))
+            timer.schedule(deadline: .now(), repeating: 0.2, leeway: .milliseconds(15))
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
-                self.onUpdate?(self.check())
+                update(self.check())
             }
             self.timer = timer
             timer.resume()
@@ -65,34 +65,29 @@ final class MeetingMonitor: @unchecked Sendable {
     }
 
     private func forget() {
-        lastKnown = nil
-        webButtons = []
-        nextSearch = .distantPast
         exposed.values.forEach { Self.exposePages(of: $0, false) }
         exposed = [:]
     }
 
-    private func check() -> State {
-        guard AXIsProcessTrusted() else { return .noPermission }
-        guard Self.anotherAppUsesMicrophone() else {
+    private func check() -> CallTracker.Observation {
+        // Date the check before AX calls. A slow or hung app must never renew an old decision.
+        let time = Self.now
+        guard AXIsProcessTrusted() else { return .init(.noPermission, at: time) }
+        guard let inputs = CallInput.active() else { return .init(.unknown, at: time) }
+        if inputs.isEmpty {
             forget()
-            return .noCall
+            return .init(.noCall, at: time)
         }
-
-        var states = [zoomState()].compactMap { $0 }
-        var web = webButtons.compactMap(Self.state(ofButton:))
-        if web.isEmpty, Date() >= nextSearch {
-            // Walking a big page is slow, so searching takes at most a fifth of the time.
-            let started = Date()
-            webButtons = findWebButtons()
-            nextSearch = Date().addingTimeInterval(4 * -started.timeIntervalSinceNow)
-            web = webButtons.compactMap(Self.state(ofButton:))
+        guard inputs.count == 1, let input = inputs.first,
+              let app = NSRunningApplication(processIdentifier: input.app),
+              let id = app.bundleIdentifier else { return .init(.unknown, at: time) }
+        let states: [State]
+        if id == Self.zoom {
+            states = zoomStates(app)
+        } else {
+            states = webStates(app, isTeams: Self.teams.contains(id), deadline: time + CallTracker.timeout)
         }
-        states += web
-
-        // A call in a background browser tab can't be read; it keeps the state it was left in.
-        if !states.isEmpty { lastKnown = states.contains(.unmuted) ? .unmuted : .muted }
-        return lastKnown ?? .unknown
+        return CallTracker.check(inputs: inputs, buttons: states, at: time)
     }
 
     // MARK: - Labels
@@ -100,40 +95,52 @@ final class MeetingMonitor: @unchecked Sendable {
     /// Labels name the action, so "turn off microphone" means that it's on now.
     /// Meet and Teams follow the browser's or account's language, hence the translations.
     private static let mutedLabels = [
-        "turn on microphone", "unmute mic", "unmute my mic", "unmute my audio", "unmute audio", "unmute (",
+        "turn on microphone", "unmute mic", "unmute microphone", "unmute my mic", "unmute my microphone", "unmute my audio", "unmute audio",
         "увімкнути мікрофон", "ввімкнути мікрофон", "включить микрофон"
     ]
     private static let unmutedLabels = [
-        "turn off microphone", "mute mic", "mute my mic", "mute my audio", "mute audio", "mute (",
+        "turn off microphone", "mute mic", "mute microphone", "mute my mic", "mute my microphone", "mute my audio", "mute audio",
         "вимкнути мікрофон", "выключить микрофон", "отключить микрофон"
     ]
 
     static func state(ofLabel label: String) -> State? {
         let label = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if mutedLabels.contains(where: label.hasPrefix) { return .muted }
-        if unmutedLabels.contains(where: label.hasPrefix) { return .unmuted }
+        // Match the complete action, optionally followed by a keyboard shortcut.
+        let parts = label.components(separatedBy: " (")
+        if parts.count > 1 {
+            guard parts.count == 2, parts[1].hasSuffix(")"),
+                  ["⌘", "ctrl+", "ctrl +", "command+", "command +", "cmd+", "cmd +", "⌃"].contains(
+                    where: parts[1].hasPrefix
+                  ) else { return nil }
+        }
+        let action = parts[0]
+        if mutedLabels.contains(action) || action == "unmute" && parts.count == 2 { return .muted }
+        if unmutedLabels.contains(action) || action == "mute" && parts.count == 2 { return .unmuted }
         return nil
     }
 
     private static func state(ofButton button: AXUIElement) -> State? {
+        var states: [State] = []
         for attribute in [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute] {
-            if let label: String = value(button, attribute), let state = state(ofLabel: label) { return state }
+            guard let label: String = value(button, attribute) else { continue }
+            if let state = state(ofLabel: label) {
+                states.append(state)
+            } else if let id: String = value(button, "AXDOMIdentifier"), id == "microphone-button" {
+                if label.lowercased() == "unmute" { states.append(.muted) }
+                if label.lowercased() == "mute" { states.append(.unmuted) }
+            }
         }
-        // Teams' own button may be labelled just "Mute", which elsewhere could mean another participant.
-        if let id: String = value(button, "AXDOMIdentifier"), id == "microphone-button",
-           let label: String = value(button, kAXDescriptionAttribute) ?? value(button, kAXTitleAttribute) {
-            if label.lowercased().hasPrefix("unmute") { return .muted }
-            if label.lowercased().hasPrefix("mute") { return .unmuted }
-        }
-        return nil
+        guard let state = states.first else { return nil }
+        guard states.allSatisfy({ $0 == state }), value(button, kAXEnabledAttribute) == true else { return .unknown }
+        return state
     }
 
     // MARK: - Zoom
 
     /// Zoom's menu bar has the mute command during a call, whichever window is in front.
-    private func zoomState() -> State? {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.zoom).first,
-              let menuBar: AXUIElement = Self.value(Self.element(of: app), kAXMenuBarAttribute) else { return nil }
+    private func zoomStates(_ app: NSRunningApplication) -> [State] {
+        guard let menuBar: AXUIElement = Self.value(Self.element(of: app), kAXMenuBarAttribute) else { return [] }
+        var states: [State] = []
 
         // Zoom's own translations, so that every language it supports works.
         let bundle = app.bundleURL.flatMap(Bundle.init(url:))
@@ -145,34 +152,45 @@ final class MeetingMonitor: @unchecked Sendable {
         for menu in Self.children(menuBar) {
             for item in Self.children(menu).flatMap(Self.children) {
                 guard let title: String = Self.value(item, kAXTitleAttribute) else { continue }
-                if unmute.contains(where: { $0?.caseInsensitiveCompare(title) == .orderedSame }) { return .muted }
-                if mute.contains(where: { $0?.caseInsensitiveCompare(title) == .orderedSame }) { return .unmuted }
+                let state: State
+                if unmute.contains(where: { $0?.caseInsensitiveCompare(title) == .orderedSame }) { state = .muted }
+                else if mute.contains(where: { $0?.caseInsensitiveCompare(title) == .orderedSame }) { state = .unmuted }
+                else { continue }
+                states.append(Self.value(item, kAXEnabledAttribute) == true ? state : .unknown)
             }
         }
-        return nil
+        return states
     }
 
     // MARK: - Web pages
 
-    private func findWebButtons() -> [AXUIElement] {
-        var found: [AXUIElement] = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard let id = app.bundleIdentifier else { continue }
-            let isTeams = Self.teams.contains(id)
-            guard isTeams || Self.browsers.contains(id) else { continue }
-
-            let element = Self.element(of: app)
-            if exposed[app.processIdentifier] == nil {
-                exposed[app.processIdentifier] = element
-                Self.exposePages(of: element, true)
-            }
-            for window in Self.value(element, kAXWindowsAttribute) as [AXUIElement]? ?? [] {
-                for page in Self.webAreas(in: window) where isTeams || Self.isMeeting(page) {
-                    if let button = Self.muteButton(in: page) { found.append(button) }
-                }
-            }
+    private func webStates(_ app: NSRunningApplication, isTeams: Bool, deadline: Double) -> [State] {
+        let element = Self.element(of: app)
+        if exposed[app.processIdentifier] == nil {
+            exposed[app.processIdentifier] = element
+            Self.exposePages(of: element, true)
         }
-        return found
+        // Re-read the current pages. A hidden tab may still have a readable old AX button.
+        guard let windows: [AXUIElement] = Self.value(element, kAXWindowsAttribute) else { return [] }
+        var pages: [AXUIElement] = []
+        for window in windows {
+            let complete = Self.visit(window, limit: 2_000, deadline: deadline) { element, role in
+                guard role == "AXWebArea" else { return .goOn }
+                if isTeams || Self.isMeeting(element) { pages.append(element) }
+                return .skipChildren
+            }
+            guard complete else { return [] }
+        }
+        guard pages.count == 1, let page = pages.first else { return [] }
+        var states: [State] = []
+        let complete = Self.visit(page, limit: 8_000, deadline: deadline) { element, role in
+            if role == kAXButtonRole || role == kAXCheckBoxRole, let state = Self.state(ofButton: element) {
+                states.append(state)
+                if states.count > 1 { return .stop }
+            }
+            return .goOn
+        }
+        return complete ? states : []
     }
 
     /// Chromium hides page contents from Accessibility until asked, and shows them about two seconds later.
@@ -187,43 +205,25 @@ final class MeetingMonitor: @unchecked Sendable {
         return meetingHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
-    /// Pages inside a window, without looking into the pages themselves.
-    private static func webAreas(in window: AXUIElement) -> [AXUIElement] {
-        var result: [AXUIElement] = []
-        visit(window, limit: 2_000) { element, role in
-            if role == "AXWebArea" { result.append(element) }
-            return role == "AXWebArea" ? .skipChildren : .goOn
-        }
-        return result
-    }
-
-    private static func muteButton(in page: AXUIElement) -> AXUIElement? {
-        var result: AXUIElement?
-        visit(page, limit: 8_000) { element, role in
-            if role == kAXButtonRole || role == kAXCheckBoxRole, state(ofButton: element) != nil {
-                result = element
-                return .stop
-            }
-            return .goOn
-        }
-        return result
-    }
-
     private enum Step { case goOn, skipChildren, stop }
 
     /// Breadth-first; the limit keeps huge pages from blocking the checks.
-    private static func visit(_ root: AXUIElement, limit: Int, _ body: (AXUIElement, String) -> Step) {
+    private static func visit(
+        _ root: AXUIElement, limit: Int, deadline: Double, _ body: (AXUIElement, String) -> Step
+    ) -> Bool {
         var elements = [root]
         var index = 0
         while index < elements.count, index < limit {
+            guard now < deadline else { return false }
             let element = elements[index]
             index += 1
             switch body(element, value(element, kAXRoleAttribute) ?? "") {
             case .goOn: elements += children(element)
             case .skipChildren: break
-            case .stop: return
+            case .stop: return false
             }
         }
+        return index == elements.count
     }
 
     // MARK: - Accessibility
@@ -243,35 +243,5 @@ final class MeetingMonitor: @unchecked Sendable {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return value as? T
-    }
-
-    // MARK: - Microphone use
-
-    private static func anotherAppUsesMicrophone() -> Bool {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return false }
-        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return false }
-
-        return processes.contains { process in
-            audioProperty(process, kAudioProcessPropertyIsRunningInput, default: UInt32(0)) != 0
-                && audioProperty(process, kAudioProcessPropertyPID, default: pid_t(0)) != getpid()
-        }
-    }
-
-    private static func audioProperty<T: FixedWidthInteger>(
-        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, default defaultValue: T
-    ) -> T {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
-        )
-        var value = defaultValue
-        var size = UInt32(MemoryLayout<T>.size)
-        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : defaultValue
     }
 }
