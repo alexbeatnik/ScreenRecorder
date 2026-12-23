@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+ScreenRecorder.app/
+.DS_Store
